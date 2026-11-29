@@ -1,4 +1,4 @@
-subdir-ccflags-y +=
+subdir-ccflags-y += -Werror
 
 mediatek-drm-y := mtk_drm_drv.o \
 		  mtk_disp_color.o \
