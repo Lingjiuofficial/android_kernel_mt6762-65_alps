@@ -204,6 +204,7 @@ source "drivers/input/touchscreen/mediatek/goodix_berlin_driver/Kconfig"
 
 config TOUCHSCREEN_MTK_CTSXXXX
 	bool "AXS15260 (CTS/AXS) capacitive touch panel"
+	select TOUCHSCREEN_MTK
 	
 	help
 	  This selects support for the AXS15260 (AxsTech CTS) capacitive
