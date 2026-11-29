@@ -542,9 +542,9 @@ endif
 
 endif
 
-# Enable for all built object files
+# Enable -Werror for all built object files
 ifneq ($(W),1)
-$(foreach _o,$(addprefix CFLAGS_,$($(PVRSRV_MODNAME)-y)),$(eval $(_o) +=
+$(foreach _o,$(addprefix CFLAGS_,$($(PVRSRV_MODNAME)-y)),$(eval $(_o) += -Werror))
 endif
 
 $(PVRSRV_MODNAME)-y += \

@@ -13,10 +13,6 @@
 #define pr_fmt(fmt) KBUILD_BASENAME ": " fmt
 
 #include <linux/init.h>
-/* BakaSU manual hook (drivers/kernelsu/runtime/ksud_integration.c) */
-#ifdef CONFIG_KSU
-int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);
-#endif
 #include <linux/types.h>
 #include <linux/idr.h>
 #include <linux/input/mt.h>
@@ -441,10 +437,6 @@ void input_event(struct input_dev *dev,
 		 unsigned int type, unsigned int code, int value)
 {
 	unsigned long flags;
-
-#ifdef CONFIG_KSU
-	ksu_handle_input_handle_event(&type, &code, &value);
-#endif
 
 	if (is_event_supported(type, dev->evbit, EV_MAX)) {
 

@@ -202,15 +202,4 @@ config TOUCHSCREEN_GOODIX_BRL
 	  If unsure, say N.
 source "drivers/input/touchscreen/mediatek/goodix_berlin_driver/Kconfig"
 
-config TOUCHSCREEN_MTK_CTSXXXX
-	bool "AXS15260 (CTS/AXS) capacitive touch panel"
-	
-	help
-	  This selects support for the AXS15260 (AxsTech CTS) capacitive
-	  touch panel used on BF61 (MT6765) devices. The controller sits on
-	  I2C0 at 0x5D and is described by the "mediatek,cap_touch" DT node.
-	  Say Y here if you have BF61 hardware.
-
-	  If unsure, say N.
-
 endif
