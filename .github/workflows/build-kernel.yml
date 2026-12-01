@@ -168,6 +168,10 @@ jobs:
           # 兜底：其余目录如果也有 -Werror，统一不再把告警当错误
           echo "KCFLAGS_EXTRA=-Wno-error" >> "$GITHUB_ENV"
 
+      - name: Fix kernel release (suppress + suffix)
+        run: |
+          : > .scmversion
+
       - name: Configure kernel
         run: |
           make -j"$(nproc)" ARCH=arm64 O=out "$DEFCONFIG"
