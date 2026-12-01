@@ -1,0 +1,212 @@
+name: Build SukiSU-Nova kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: "内核配置（默认 bf61_defconfig）"
+        type: string
+        required: true
+        default: bf61_defconfig
+      debug_info:
+        description: "保留调试符号"
+        type: boolean
+        default: false
+      release_tag:
+        description: "可选：发布到 Release 的 tag"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-sukisu-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ARCH: arm64
+  CROSS_COMPILE: aarch64-linux-gnu-
+  CC: aarch64-linux-gnu-gcc-10
+  CROSS_CC: aarch64-linux-gnu-gcc-10
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  KBUILD_BUILD_USER: github
+  KBUILD_BUILD_HOST: actions
+
+jobs:
+  build:
+    name: Compile SukiSU-Nova kernel
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout kernel
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Resolve build parameters
+        id: params
+        run: |
+          set -euo pipefail
+          defconfig="${{ inputs.defconfig }}"
+          [ -n "$defconfig" ] || defconfig="bf61_defconfig"
+          debug_info="${{ inputs.debug_info }}"
+          [ -n "$debug_info" ] || debug_info="false"
+          short_sha="${GITHUB_SHA:0:7}"
+          name="SukiSUNova-kernel-${defconfig%_defconfig}-$(date -u +%Y%m%d)-${short_sha}"
+          echo "DEFCONFIG=$defconfig" >> "$GITHUB_ENV"
+          echo "DEBUG_INFO=$debug_info" >> "$GITHUB_ENV"
+          echo "KERNEL_NAME=$name" >> "$GITHUB_ENV"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "defconfig=$defconfig" >> "$GITHUB_OUTPUT"
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/lib/jvm || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev xz-utils cpio \
+            zip unzip ccache gcc-10-aarch64-linux-gnu binutils-aarch64-linux-gnu git
+          command -v aarch64-linux-gnu-gcc >/dev/null || sudo ln -sf "$(command -v aarch64-linux-gnu-gcc-10)" /usr/local/bin/aarch64-linux-gnu-gcc
+          ccache --max-size=2G
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-sukisu-${{ steps.params.outputs.defconfig }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-sukisu-${{ steps.params.outputs.defconfig }}-
+            ccache-${{ steps.params.outputs.defconfig }}-
+
+      - name: Patch vendor tree for GCC
+        run: |
+          set -euo pipefail
+          sed -i 's/^inline void uclamp_se_set(/void uclamp_se_set(/' kernel/sched/sched.h || true
+          sed -i 's/^inline void ksm_flock(/void ksm_flock(/' include/linux/keyslot-manager.h || true
+          sed -i 's/^inline void blk_crypto_flock(/void blk_crypto_flock(/' include/linux/blk-crypto.h || true
+          sed -i 's/^inline u32 spi_read_reg(/u32 spi_read_reg(/' drivers/misc/mediatek/cmdq/bridge/cmdq-bdg.h || true
+          sed -i 's/^inline s32 spi_write_reg(/s32 spi_write_reg(/' drivers/misc/mediatek/cmdq/bridge/cmdq-bdg.h || true
+          grep -rlZ -I -- "-Werror" drivers sound | tr '\0' '\n' \
+            | grep -E '(Makefile|Kbuild\.mk|Kbuild)$' \
+            | xargs -r sed -i 's/ *-Werror[^[:space:]]*//g' || true
+          makefile_dts=arch/arm64/boot/dts/mediatek/Makefile
+          grep -q 'mt6765\.dtb' "$makefile_dts" || sed -i '1a dtb-$(CONFIG_ARCH_MEDIATEK) += mt6765.dtb' "$makefile_dts"
+          echo "KCFLAGS_EXTRA=-Wno-error" >> "$GITHUB_ENV"
+          # 避免 setlocalversion 因工作区改动给内核版本加 "+"（会破坏 vendor 模块 vermagic）
+          : > .scmversion
+
+      - name: Integrate SukiSU-Nova (builtin)
+        run: |
+          set -euo pipefail
+          echo "==> clone SukiSU-Nova builtin branch"
+          rm -rf KernelSU drivers/kernelsu
+          git clone --depth 1 --single-branch --branch builtin \
+            https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
+          test -d KernelSU/kernel || { echo "ERROR: KernelSU/kernel missing"; ls KernelSU; exit 1; }
+          cp -a KernelSU/kernel drivers/kernelsu
+          test -f drivers/kernelsu/Kconfig || { echo "ERROR: drivers/kernelsu/Kconfig missing"; ls drivers/kernelsu; exit 1; }
+          # Makefile / Kconfig 入口
+          grep -q 'obj-$(CONFIG_KSU) += kernelsu/' drivers/Makefile \
+            || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig \
+            || sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          echo "==> integration done"
+          grep -n 'kernelsu' drivers/Makefile | tail -3
+          grep -n 'kernelsu/Kconfig' drivers/Kconfig | tail -3
+
+      - name: Configure kernel
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" ARCH=arm64 O=out "$DEFCONFIG"
+
+          cfg=out/.config
+          echo "==> enable SukiSU-Nova / SUSFS / KPM"
+          scripts/config --file "$cfg" -e KSU
+          scripts/config --file "$cfg" -e KALLSYMS_ALL
+          scripts/config --file "$cfg" -e KPM
+          scripts/config --file "$cfg" -e KSU_SUSFS
+          for opt in KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT \
+                     KSU_SUSFS_SUS_OVERLAYFS KSU_SUSFS_SUS_OPEN_REDIRECT KSU_SUSFS_SUS_SU \
+                     KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_SPOOF_CMDLINE KSU_SUSFS_ENABLE_LOG \
+                     KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SUS_MAP \
+                     KSU_HACK_ARM64_BRANCH_LINK KSU_MANUAL_SU KSU_LSM_SECURITY_HOOKS; do
+            scripts/config --file "$cfg" -e "$opt" || true
+          done
+          scripts/config --file "$cfg" -d KSU_DEBUG || true
+
+          if [ "$DEBUG_INFO" != "true" ]; then
+            scripts/config --file "$cfg" \
+              -d DEBUG_INFO -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_REDUCED -d GDB_SCRIPTS || true
+          fi
+          make -j"$(nproc)" ARCH=arm64 O=out olddefconfig
+
+          echo "==> 校验最终配置"
+          grep -E '^CONFIG_(KSU|KPM|KALLSYMS_ALL|KSU_SUSFS)' "$cfg" | sort
+          echo "--- 未变成 y 的项会导致功能缺失，仅警告 ---"
+          for want in CONFIG_KSU CONFIG_KALLSYMS_ALL CONFIG_KPM CONFIG_KSU_SUSFS; do
+            grep -q "^$want=y" "$cfg" || echo "::warning::$want 未启用（符号可能不存在，需调整）"
+          done
+
+      - name: Build kernel
+        run: |
+          set -euo pipefail
+          export KBUILD_BUILD_TIMESTAMP="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          make -j"$(nproc)" ARCH=arm64 O=out CC="ccache $CROSS_CC" KCFLAGS="$KCFLAGS_EXTRA" Image.gz
+
+      - name: Build dtbs (best effort)
+        run: |
+          make -j"$(nproc)" ARCH=arm64 O=out CC="ccache $CROSS_CC" KCFLAGS="$KCFLAGS_EXTRA" dtbs || echo "::warning::dtbs build failed"
+
+      - name: Package artifacts
+        id: package
+        run: |
+          set -euo pipefail
+          name="$KERNEL_NAME"
+          version="$(make -s ARCH=arm64 O=out kernelrelease)"
+          root="dist/$name"
+          rm -rf "$root"; mkdir -p "$root"
+          cp out/arch/arm64/boot/Image.gz "$root/Image.gz"
+          cp out/System.map "$root/System.map" || true
+          cp out/.config "$root/config"
+          mkdir -p "$root/dtb"
+          for f in bf61.dtb bf61-overlay.dtbo mt6765.dtb; do
+            [ -f "out/arch/arm64/boot/dts/mediatek/$f" ] && cp "out/arch/arm64/boot/dts/mediatek/$f" "$root/dtb/"
+          done
+          {
+            echo "kernel    : $version"
+            echo "defconfig : $DEFCONFIG"
+            echo "commit    : $GITHUB_SHA"
+            echo "compiler  : $("$CROSS_CC" --version | head -1)"
+            echo "variant   : SukiSU-Nova builtin + KPM + SUSFS"
+            echo "built at  : $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+            echo "builder   : GitHub Actions ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          } > "$root/BUILD_INFO.txt"
+          ( cd "$root" && zip -qr -9 "../$name.zip" . )
+          echo "zip=dist/$name.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.params.outputs.name }}
+          path: dist/${{ steps.params.outputs.name }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish release
+        if: inputs.release_tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: ${{ inputs.release_tag }}
+          files: ${{ steps.package.outputs.zip }}
+          generate_release_notes: true
